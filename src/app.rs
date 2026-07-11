@@ -1,4 +1,12 @@
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use std::io::stdout;
+
+use crossterm::{
+    ExecutableCommand,
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+        MouseEvent, MouseEventKind,
+    },
+};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Position, Spacing},
@@ -10,6 +18,8 @@ pub struct LassoApp {
     running: bool,
     text: String,
     cursor_offset: usize,
+    history: Vec<String>,
+    scroll_offset: u16,
 }
 
 impl LassoApp {
@@ -18,6 +28,8 @@ impl LassoApp {
             running: false,
             text: "".to_owned(),
             cursor_offset: 0,
+            history: Vec::new(),
+            scroll_offset: 0,
         }
     }
 
@@ -47,8 +59,20 @@ impl LassoApp {
                 self.cursor_offset += 1;
             }
             KeyCode::Enter => {
-                self.text.clear();
+                self.history.push(self.text.split_off(0));
                 self.cursor_offset = 0;
+            }
+            _ => {}
+        }
+    }
+
+    const fn handle_mouse_event(&mut self, event: MouseEvent) {
+        match event.kind {
+            MouseEventKind::ScrollDown if self.scroll_offset > 0 => {
+                self.scroll_offset -= 1;
+            }
+            MouseEventKind::ScrollUp if (self.scroll_offset as usize) < self.history.len() => {
+                self.scroll_offset += 1;
             }
             _ => {}
         }
@@ -57,6 +81,7 @@ impl LassoApp {
     fn handle_events(&mut self) -> Result<(), ()> {
         match event::read().map_err(|_| ())? {
             Event::Key(key_event) if key_event.is_press() => self.handle_keypress(key_event),
+            Event::Mouse(mouse_event) => self.handle_mouse_event(mouse_event),
             _ => {}
         };
         Ok(())
@@ -66,10 +91,14 @@ impl LassoApp {
         let [fill_area, text_area] = Layout::vertical([Constraint::Fill(1), Constraint::Length(3)])
             .spacing(Spacing::Overlap(1))
             .areas(frame.area());
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Lasso")
-            .merge_borders(MergeStrategy::Exact);
+        let block = Paragraph::new(self.history.join("\n"))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Lasso")
+                    .merge_borders(MergeStrategy::Exact),
+            )
+            .scroll((self.scroll_offset, 0));
         let text_display = Paragraph::new(self.text.clone()).block(
             Block::default()
                 .borders(Borders::ALL)
@@ -84,11 +113,12 @@ impl LassoApp {
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), ()> {
         self.running = true;
-
+        stdout().execute(EnableMouseCapture).map_err(|_| ())?;
         while self.running {
             terminal.draw(|frame| self.draw(frame)).map_err(|_| ())?;
             self.handle_events()?;
         }
+        stdout().execute(DisableMouseCapture).map_err(|_| ())?;
         Ok(())
     }
 }
