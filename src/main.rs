@@ -1,9 +1,24 @@
 #![warn(clippy::all, clippy::nursery)]
+#![feature(negative_impls)]
 
 mod app;
-use crate::app::LassoApp;
+mod config;
+mod embedding;
+mod model;
+mod openai;
+mod tools;
 
-fn main() {
+use ratatui::{init, restore};
+
+use crate::{app::LassoApp, config::Config, model::ModelService};
+
+#[tokio::main]
+async fn main() {
+    let config: Config = Config::default();
+    let model_service: ModelService = ModelService::new(&config);
+
     let mut app = LassoApp::new();
-    let _ = ratatui::run(|terminal| app.run(terminal));
+    let mut terminal = init();
+    let _ = app.run(&mut terminal).await;
+    restore();
 }

@@ -3,10 +3,11 @@ use std::io::stdout;
 use crossterm::{
     ExecutableCommand,
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
-        MouseEvent, MouseEventKind,
+        DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent,
+        KeyModifiers, MouseEvent, MouseEventKind,
     },
 };
+use futures::StreamExt;
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Position, Spacing},
@@ -78,8 +79,8 @@ impl LassoApp {
         }
     }
 
-    fn handle_events(&mut self) -> Result<(), ()> {
-        match event::read().map_err(|_| ())? {
+    fn handle_event(&mut self, event: Event) -> Result<(), ()> {
+        match event {
             Event::Key(key_event) if key_event.is_press() => self.handle_keypress(key_event),
             Event::Mouse(mouse_event) => self.handle_mouse_event(mouse_event),
             _ => {}
@@ -111,12 +112,15 @@ impl LassoApp {
         );
     }
 
-    pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), ()> {
+    pub async fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), ()> {
         self.running = true;
+        let mut reader = EventStream::new();
         stdout().execute(EnableMouseCapture).map_err(|_| ())?;
         while self.running {
             terminal.draw(|frame| self.draw(frame)).map_err(|_| ())?;
-            self.handle_events()?;
+            if let Some(Ok(event)) = reader.next().await {
+                self.handle_event(event)?;
+            }
         }
         stdout().execute(DisableMouseCapture).map_err(|_| ())?;
         Ok(())
