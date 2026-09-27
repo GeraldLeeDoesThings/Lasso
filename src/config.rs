@@ -34,12 +34,13 @@ pub struct Config {
     #[serde(deserialize_with = "deserialize_url")]
     pub embedding_api_base_url: Url,
     pub embedding_api_key: Option<String>,
+    pub default_model: String,
+    pub default_system_prompt: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
         let config_text = fs::read_to_string("config.toml").expect("Config file missing!");
-        println!("{:?}", config_text);
         toml::from_str(&config_text).expect("Config is malformed!")
     }
 }

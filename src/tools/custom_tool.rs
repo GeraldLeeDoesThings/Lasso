@@ -1,27 +1,59 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, todo, unimplemented};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeStruct};
 
 use crate::{
-    openai::{CustomToolCall, FunctionCaller, GrammarSyntax, Output, ResponseStatus},
-    tools::tool::{ToolCaller, ToolCallerTotal},
+    openai::{FunctionCaller, GrammarSyntax, Output, ResponseStatus, ToolOutputItem},
+    tools::{
+        tool::{ToolCaller, ToolCallerTotal},
+        traits::{Signature, ToolOutput},
+    },
 };
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Hash)]
 pub struct CustomToolSignature {
-    name: String,
-    allowed_callers: Option<HashSet<ToolCaller>>,
+    name: &'static str,
+    allowed_callers: Option<ToolCallerTotal>,
     defer_loading: Option<bool>,
-    description: Option<String>,
+    description: Option<&'static str>,
     format: Option<CustomToolFormat>,
 }
 
+impl Serialize for CustomToolSignature {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut state = serializer.serialize_struct("CustomToolSignature", 5)?;
+        state.serialize_field("name", self.name)?;
+        match self.allowed_callers {
+            Some(allowed_callers) => {
+                state.serialize_field("allowed_callers", &allowed_callers.to_list())?
+            }
+            None => state.skip_field("allowed_callers")?,
+        }
+        match self.defer_loading {
+            Some(defer_loading) => state.serialize_field("defer_loading", &defer_loading)?,
+            None => state.skip_field("defer_loading")?,
+        }
+        match self.description {
+            Some(description) => state.serialize_field("description", description)?,
+            None => state.skip_field("description")?,
+        }
+        match self.format {
+            Some(format) => state.serialize_field("format", &format)?,
+            None => state.skip_field("format")?,
+        }
+        state.end()
+    }
+}
+
 impl CustomToolSignature {
-    pub fn new(
-        name: String,
-        allowed_callers: Option<HashSet<ToolCaller>>,
+    pub const fn new(
+        name: &'static str,
+        allowed_callers: Option<ToolCallerTotal>,
         defer_loading: Option<bool>,
-        description: Option<String>,
+        description: Option<&'static str>,
         format: Option<CustomToolFormat>,
     ) -> Self {
         Self {
@@ -34,44 +66,32 @@ impl CustomToolSignature {
     }
 }
 
-pub struct ConstantCustomToolSignature {
-    name: &'static str,
-    allowed_callers: Option<ToolCallerTotal>,
-    defer_loading: Option<bool>,
-    description: Option<&'static str>,
-    format: Option<ConstantCustomToolFormat>,
-}
+impl Signature for CustomToolSignature {
+    type CallType = CustomToolCall;
 
-impl ConstantCustomToolSignature {
-    pub const fn new(
-        name: &'static str,
-        allowed_callers: Option<ToolCallerTotal>,
-        defer_loading: Option<bool>,
-        description: Option<&'static str>,
-        format: Option<ConstantCustomToolFormat>,
-    ) -> Self {
-        Self {
-            name,
-            allowed_callers,
-            defer_loading,
-            description,
-            format,
+    fn call_matches(&self, call: &CustomToolCall) -> bool {
+        if call.name != self.name {
+            return false;
         }
+        if !self.allowed_callers.is_none_or(|allowed| {
+            call.caller
+                .as_ref()
+                .is_none_or(|caller| allowed.caller_is_allowed(caller.into()))
+        }) {
+            return false;
+        }
+        if !self
+            .format
+            .is_none_or(|format| format.matches_input(&call.input))
+        {
+            return false;
+        }
+        true
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase", tag = "type")]
+#[derive(Debug, Clone, Copy, Hash, Serialize)]
 pub enum CustomToolFormat {
-    Text,
-    Grammar {
-        definition: String,
-        syntax: GrammarSyntax,
-    },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum ConstantCustomToolFormat {
     Text,
     Grammar {
         definition: &'static str,
@@ -79,67 +99,79 @@ pub enum ConstantCustomToolFormat {
     },
 }
 
-impl Into<CustomToolSignature> for ConstantCustomToolSignature {
-    fn into(self) -> CustomToolSignature {
-        CustomToolSignature {
-            name: self.name.to_string(),
-            allowed_callers: self.allowed_callers.map(|caller_enum| {
-                HashSet::from_iter(caller_enum.to_list().into_iter().filter_map(|v| v))
-            }),
-            defer_loading: self.defer_loading,
-            description: self.description.map(|description| description.to_string()),
-            format: self.format.map(|format| format.into()),
-        }
-    }
-}
-
-impl Into<CustomToolFormat> for ConstantCustomToolFormat {
-    fn into(self) -> CustomToolFormat {
+impl CustomToolFormat {
+    pub fn matches_input(&self, _input: &String) -> bool {
         match self {
-            ConstantCustomToolFormat::Text => CustomToolFormat::Text,
-            ConstantCustomToolFormat::Grammar { definition, syntax } => CustomToolFormat::Grammar {
-                definition: definition.to_string(),
-                syntax,
-            },
+            CustomToolFormat::Text => true,
+            CustomToolFormat::Grammar {
+                definition: _,
+                syntax: _,
+            } => unimplemented!(),
         }
     }
 }
 
 pub trait CustomTool {
-    const SIGNATURE: ConstantCustomToolSignature;
+    fn get_signature(&self) -> CustomToolSignature;
 
-    fn call(&mut self, input: CustomToolCall) -> Output;
+    fn call(&mut self, input: &CustomToolCall) -> Output;
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", rename = "function_call_output")]
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(tag = "type", rename = "custom_tool_call_output")]
 pub struct CustomToolCallOutput {
-    id: String,
     call_id: String,
     output: Output,
-    status: ResponseStatus,
+    id: Option<String>,
     caller: Option<FunctionCaller>,
-    created_by: Option<String>,
 }
 
-pub struct PingTool {}
-
-impl CustomTool for PingTool {
-    const SIGNATURE: ConstantCustomToolSignature = ConstantCustomToolSignature::new(
-        "Ping Tool",
-        None,
-        None,
-        Some("Unconditionally responds with 'pong'."),
-        None,
-    );
-
-    fn call(&mut self, _input: CustomToolCall) -> Output {
-        Output::new_string("pong".to_string())
+impl Into<ToolOutputItem> for CustomToolCallOutput {
+    fn into(self) -> ToolOutputItem {
+        ToolOutputItem::CustomToolCallOutput(self)
     }
 }
 
-impl PingTool {
-    pub const fn new() -> Self {
-        Self {}
+impl ToolOutput for CustomToolCallOutput {
+    type CallType = CustomToolCall;
+
+    fn from_output_call_pair(output: Output, call: CustomToolCall) -> Self {
+        Self {
+            call_id: call.call_id,
+            output,
+            id: None,
+            caller: call.caller,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(tag = "type", rename = "custom_tool_call")]
+pub struct CustomToolCall {
+    call_id: String,
+    input: String,
+    name: String,
+    id: Option<String>,
+    caller: Option<FunctionCaller>,
+    namespace: Option<String>,
+}
+
+impl CustomToolCall {
+    pub const fn new(
+        call_id: String,
+        input: String,
+        name: String,
+        id: Option<String>,
+        caller: Option<FunctionCaller>,
+        namespace: Option<String>,
+    ) -> Self {
+        Self {
+            call_id,
+            input,
+            name,
+            id,
+            caller,
+            namespace,
+        }
     }
 }

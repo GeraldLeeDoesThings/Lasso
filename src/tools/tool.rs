@@ -1,3 +1,5 @@
+use std::matches;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Hash, Serialize, Clone, Copy)]
@@ -7,6 +9,7 @@ pub enum ToolCaller {
     Programmatic,
 }
 
+#[derive(Debug, Clone, Copy, Hash)]
 pub enum ToolCallerTotal {
     None,
     Direct,
@@ -21,6 +24,15 @@ impl ToolCallerTotal {
             ToolCallerTotal::Direct => [Some(ToolCaller::Direct), None],
             ToolCallerTotal::Programmatic => [Some(ToolCaller::Programmatic), None],
             ToolCallerTotal::Both => [Some(ToolCaller::Direct), Some(ToolCaller::Programmatic)],
+        }
+    }
+
+    pub const fn caller_is_allowed(&self, caller: ToolCaller) -> bool {
+        match self {
+            ToolCallerTotal::None => false,
+            ToolCallerTotal::Direct => matches!(caller, ToolCaller::Direct),
+            ToolCallerTotal::Programmatic => matches!(caller, ToolCaller::Programmatic),
+            ToolCallerTotal::Both => true,
         }
     }
 }

@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fs::File, io::Write};
+use std::{fs::File, io::Write, iter, matches, todo};
 
 use reqwest::{Client, Method, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -9,7 +9,10 @@ use crate::{
     embedding::{CreateEmbeddingResponse, EmbeddingRequest},
     openai::url_extensions::*,
     tools::{
-        custom_tool::{CustomToolCallOutput, CustomToolFormat, CustomToolSignature},
+        custom_tool::{
+            CustomToolCall, CustomToolCallOutput, CustomToolSignature,
+        },
+        function_tool::{FunctionCall, FunctionCallOutput, FunctionToolSignature},
         tool::ToolCaller,
     },
 };
@@ -34,7 +37,7 @@ struct ListModelsResponse {
     data: Vec<Model>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 enum ResponseErrorCode {
     ServerError,
@@ -61,20 +64,20 @@ enum ResponseErrorCode {
     Custom,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 struct ResponseError {
     code: ResponseErrorCode,
     message: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(untagged)]
 pub enum Instructions {
     Raw(String),
     Parts(Vec<EasyInputMessage>),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseStatus {
     InProgress,
@@ -82,7 +85,7 @@ pub enum ResponseStatus {
     Incomplete,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchStatus {
     InProgress,
@@ -92,21 +95,30 @@ pub enum SearchStatus {
     Failed,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "snake_case")]
 enum ResponsePhase {
     Commentary,
     FinalAnswer,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "lowercase", tag = "type")]
 pub enum FunctionCaller {
     Direct {},
     Program { caller_id: String },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+impl Into<ToolCaller> for &FunctionCaller {
+    fn into(self) -> ToolCaller {
+        match self {
+            FunctionCaller::Direct {} => ToolCaller::Direct,
+            FunctionCaller::Program { caller_id: _ } => ToolCaller::Programmatic,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "snake_case", tag = "type")]
 enum ResponseInput {
     InputText { text: String },
@@ -114,7 +126,7 @@ enum ResponseInput {
     InputFile {},
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(untagged)]
 pub enum Output {
     StringOutput(String),
@@ -131,23 +143,56 @@ impl Output {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(tag = "type", rename = "summary_text")]
 struct ReasoningSummary {
     text: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(tag = "type", rename = "reasoning_text")]
 struct ReasoningContent {
     text: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseOutputMessageStatus {
+    InProgress,
+    Completed,
+    Incomplete,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseOutputMessagePhase {
+    Commentary,
+    FinalAnswer,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseOutputMessageContent {
+    OutputText { text: String },
+    Refusal { refusal: String },
+}
+
+impl Into<String> for ResponseOutputMessageContent {
+   
+    fn into(self) -> String {
+        match self {
+            Self::OutputText { text } => text,
+            Self::Refusal { refusal } => refusal,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelOutputItem {
     Message {
         id: String,
+        content: Vec<ResponseOutputMessageContent>,
         role: String,
         status: ResponseStatus,
         phase: Option<ResponsePhase>,
@@ -161,38 +206,7 @@ pub enum ModelOutputItem {
     },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", rename = "custom_tool_call")]
-pub struct CustomToolCall {
-    call_id: String,
-    input: String,
-    name: String,
-    id: Option<String>,
-    caller: Option<FunctionCaller>,
-    namespace: Option<String>,
-}
-
-impl CustomToolCall {
-    pub fn new(
-        call_id: String,
-        input: String,
-        name: String,
-        id: Option<String>,
-        caller: Option<FunctionCaller>,
-        namespace: Option<String>,
-    ) -> Self {
-        Self {
-            call_id,
-            input,
-            name,
-            id,
-            caller,
-            namespace,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolCallItem {
     FileSearchCall {
@@ -201,39 +215,18 @@ pub enum ToolCallItem {
         status: SearchStatus,
         results: Option<Vec<Value>>,
     },
-    FunctionCall {
-        arguments: String,
-        call_id: String,
-        name: String,
-        id: Option<String>,
-        caller: Option<FunctionCaller>,
-        namespace: Option<String>,
-        status: ResponseStatus,
-    },
+    FunctionCall(FunctionCall),
     CustomToolCall(CustomToolCall),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", rename = "function_call_output")]
-pub struct FunctionCallOutput {
-    id: String,
-    output: Output,
-    status: ResponseStatus,
-    call_id: Option<String>,
-    caller: Option<FunctionCaller>,
-    created_by: Option<String>,
-    name: Option<String>,
-    namespace: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(untagged)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolOutputItem {
     FunctionCallOutput(FunctionCallOutput),
     CustomToolCallOutput(CustomToolCallOutput),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(untagged)]
 pub enum ResponseOutputItem {
     ModelOuput(ModelOutputItem),
@@ -241,14 +234,47 @@ pub enum ResponseOutputItem {
     ToolOutput(ToolOutputItem),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-struct CreateResponseResponse {
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct CreateResponseResponse {
     id: String,
     created_at: usize,
     error: Option<ResponseError>,
     instructions: Option<Instructions>,
     model: String,
-    output: Vec<ResponseOutputItem>,
+    pub output: Vec<ResponseOutputItem>,
+}
+
+impl CreateResponseResponse {
+    pub fn get_tool_calls(&self) -> impl Iterator<Item = &ToolCallItem> {
+        self.output.iter().filter_map(|item| {
+            if let ResponseOutputItem::ToolCall(tool_call) = item {
+                Some(tool_call)
+            }
+            else {
+                None
+            }
+        })
+    }
+    
+    pub fn get_response(&self) -> Vec<String> {
+        let mut responses: Vec<String> = Vec::new();
+        for item in self.output.iter() {
+            match item {
+                ResponseOutputItem::ModelOuput(
+                    ModelOutputItem::Message { id, content, role, status, phase }
+                ) => content.iter().for_each(|content_item| responses.push(content_item.clone().into())),
+                ResponseOutputItem::ModelOuput(
+                    ModelOutputItem::Reasoning { id, summary, content, encrypted_content, status }
+                ) => content.iter().for_each(|content_item| responses.push(content_item.text.clone())),
+                _ => {},
+            }
+        }
+        responses
+    }
+
+    pub fn has_tool_calls(&self) -> bool {
+        self.output.iter().any(|item| matches!(item, ResponseOutputItem::ToolCall(_)))
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -269,9 +295,9 @@ enum ChatCompletionContextPart {
     Part(Vec<ChatCompeletionContentPartText>),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "lowercase")]
-enum InputRole {
+pub enum InputRole {
     User,
     Assistant,
     System,
@@ -289,8 +315,8 @@ enum ChatCompletionMessageToolCall {
     Custom { id: String, custom: CallArgs },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-struct EasyInputMessage {
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct EasyInputMessage {
     content: String,
     role: InputRole,
 }
@@ -301,7 +327,7 @@ impl EasyInputMessage {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "lowercase")]
 enum ReasoningEffort {
     None,
@@ -314,7 +340,7 @@ enum ReasoningEffort {
     Max,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "lowercase")]
 enum Verbosity {
     Low,
@@ -322,25 +348,14 @@ enum Verbosity {
     High,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Copy)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum GrammarSyntax {
     Lark,
     Regex,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub struct FunctionToolSignature {
-    name: String,
-    parameters: Option<Value>,
-    strict: Option<bool>,
-    allowed_callers: Option<HashSet<ToolCaller>>,
-    defer_loading: Option<bool>,
-    description: Option<String>,
-    output_schema: Option<Value>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct Namespace {
     description: String,
     name: String,
@@ -357,7 +372,7 @@ impl Default for Namespace {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "lowercase", tag = "type")]
 pub enum NamespaceTool {
     Function(FunctionToolSignature),
@@ -380,7 +395,7 @@ impl TryFrom<ChatCompletionTool> for NamespaceTool {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "lowercase", tag = "type")]
 pub enum ChatCompletionTool {
     Function(FunctionToolSignature),
@@ -389,24 +404,8 @@ pub enum ChatCompletionTool {
 }
 
 impl ChatCompletionTool {
-    pub const fn new_function(
-        name: String,
-        parameters: Option<Value>,
-        strict: Option<bool>,
-        allowed_callers: Option<HashSet<ToolCaller>>,
-        defer_loading: Option<bool>,
-        description: Option<String>,
-        output_schema: Option<Value>,
-    ) -> Self {
-        Self::Function(FunctionToolSignature {
-            name,
-            parameters,
-            strict,
-            allowed_callers,
-            defer_loading,
-            description,
-            output_schema,
-        })
+    pub const fn new_function(signature: FunctionToolSignature) -> Self {
+        Self::Function(signature)
     }
 
     pub const fn new_custom(signature: CustomToolSignature) -> Self {
@@ -414,12 +413,12 @@ impl ChatCompletionTool {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 struct Reasoning {
     effort: Option<ReasoningEffort>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "lowercase")]
 enum ToolChoice {
     None,
@@ -433,11 +432,44 @@ impl Reasoning {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct CreateResponseRequest {
+#[derive(Debug, Serialize, Clone)]
+#[serde(untagged)]
+pub enum Input {
+    EasyInput(EasyInputMessage),
+    ToolCall(ToolCallItem),
+    ToolOutput(ToolOutputItem),
+    ModelOuput(ModelOutputItem),
+}
+
+impl From<EasyInputMessage> for Input {
+    fn from(value: EasyInputMessage) -> Self {
+        Self::EasyInput(value)
+    }
+}
+
+impl From<ToolOutputItem> for Input {
+    fn from(value: ToolOutputItem) -> Self {
+        Self::ToolOutput(value)
+    }
+}
+
+impl From<ResponseOutputItem> for Input {
+    fn from(value: ResponseOutputItem) -> Self {
+        match value {
+            ResponseOutputItem::ModelOuput(model_output_item) => {
+                Self::ModelOuput(model_output_item)
+            }
+            ResponseOutputItem::ToolCall(tool_call_item) => Self::ToolCall(tool_call_item),
+            ResponseOutputItem::ToolOutput(tool_output_item) => Self::ToolOutput(tool_output_item),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct CreateResponseRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     conversation: Option<String>,
-    input: Vec<EasyInputMessage>,
+    pub input: Vec<Input>,
     model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     frequency_penalty: Option<f64>,
@@ -452,7 +484,7 @@ struct CreateResponseRequest {
 }
 
 impl CreateResponseRequest {
-    pub fn new_empty(model: String, input: Vec<EasyInputMessage>) -> Self {
+    pub fn new_empty(model: String, input: Vec<Input>) -> Self {
         Self {
             conversation: None,
             input,
@@ -471,7 +503,7 @@ impl CreateResponseRequest {
     }
 }
 
-struct OpenAIClient {
+pub struct OpenAIClient {
     base_url: Url,
     embedding_base_url: Url,
     token: Option<String>,
@@ -480,7 +512,7 @@ struct OpenAIClient {
 }
 
 #[derive(Debug)]
-enum OpenAICallError {
+pub enum OpenAICallError {
     CallError(reqwest::Error),
     UnreadableText(reqwest::Error),
     FormatError(serde_json::Error),
@@ -531,7 +563,6 @@ impl OpenAIClient {
         }
 
         if let Some(body) = body {
-            println!("{}", body);
             request = request
                 .body(body)
                 .header("Content-Type", "application/json");
@@ -542,7 +573,6 @@ impl OpenAIClient {
             .text()
             .await
             .map_err(OpenAICallError::UnreadableText)?;
-        println!("Response text:\n{}", response_text);
         let mut log = File::create("log.html").unwrap();
         log.write_all(response_text.as_bytes()).unwrap();
         serde_json::from_str(&response_text).map_err(OpenAICallError::FormatError)
@@ -554,12 +584,12 @@ impl OpenAIClient {
 
     pub async fn create_response(
         &self,
-        request: CreateResponseRequest,
+        request: &CreateResponseRequest,
     ) -> Result<CreateResponseResponse, OpenAICallError> {
         self.make_call(
             Method::POST,
             CREATE_CHAT,
-            Some(serde_json::to_string(&request).unwrap()),
+            Some(serde_json::to_string(request).unwrap()),
             false,
         )
         .await
@@ -581,10 +611,8 @@ impl OpenAIClient {
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        config::Config,
-        tools::custom_tool::{CustomTool, PingTool},
-    };
+
+    use crate::{config::Config, toolbox::Toolbox, tools::function_tool::PingTool};
 
     use super::*;
 
@@ -603,14 +631,15 @@ mod tests {
         let config = Config::default();
         let client = OpenAIClient::from_config(config);
         client
-            .create_response(CreateResponseRequest::new_empty(
+            .create_response(&CreateResponseRequest::new_empty(
                 "unsloth/Qwen3.8-27B-GGUF".to_string(),
                 vec![
                     EasyInputMessage::new(
                         "Answer impersonally and minimally.".to_string(),
                         InputRole::System,
-                    ),
-                    EasyInputMessage::new("Hello World!".to_string(), InputRole::User),
+                    )
+                    .into(),
+                    EasyInputMessage::new("Hello World!".to_string(), InputRole::User).into(),
                 ],
             ))
             .await
@@ -625,13 +654,15 @@ mod tests {
             "unsloth/Qwen3.8-27B-GGUF".to_string(),
             vec![
                 EasyInputMessage::new(
-                    "Answer impersonally and minimally.50236".to_string(),
+                    "Answer impersonally and minimally.".to_string(),
                     InputRole::System,
-                ),
-                EasyInputMessage::new("Call the ping tool.".to_string(), InputRole::User),
+                )
+                .into(),
+                EasyInputMessage::new("Call the ping tool.".to_string(), InputRole::User).into(),
             ],
         );
         // request.add_tool(ChatCompletionTool::Custom(PingTool::SIGNATURE.into()));
+        /*
         request.add_tool(ChatCompletionTool::Function(FunctionToolSignature {
             name: "Ping".to_string(),
             parameters: None,
@@ -641,10 +672,42 @@ mod tests {
             description: Some("Responds with 'pong'.".to_string()),
             output_schema: None,
         }));
-        client
-            .create_response(request)
+        */
+        let mut toolbox: Toolbox = Toolbox::new();
+        toolbox.add_function_tool(PingTool::new());
+        for tool in toolbox.iter_tools() {
+            request.add_tool(tool);
+        }
+        let response = client
+            .create_response(&request)
             .await
             .expect("Should be able to start chat.");
+
+        let tool_results: Vec<ToolOutputItem> = toolbox
+            .make_calls(
+                response
+                    .output
+                    .iter()
+                    .filter_map(|output_item| match output_item {
+                        ResponseOutputItem::ModelOuput(_) => None,
+                        ResponseOutputItem::ToolCall(tool_call_item) => Some(tool_call_item),
+                        ResponseOutputItem::ToolOutput(_) => None,
+                    }),
+            )
+            .collect();
+
+        assert!(!tool_results.is_empty());
+
+        request.input.extend(
+            tool_results
+                .into_iter()
+                .map(|tool_response| tool_response.into()),
+        );
+
+        let _followup = client
+            .create_response(&request)
+            .await
+            .expect("Should be able to complete chat.");
     }
 
     #[tokio::test]

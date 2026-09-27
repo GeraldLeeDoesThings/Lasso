@@ -1,4 +1,4 @@
-use std::io::stdout;
+use std::{io::stdout, todo};
 
 use crossterm::{
     ExecutableCommand,
@@ -15,26 +15,35 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
+use crate::{config::Config, dialog::{self, Dialog}, openai::OpenAIClient, toolbox::Toolbox};
+
 pub struct LassoApp {
     running: bool,
     text: String,
     cursor_offset: usize,
     history: Vec<String>,
     scroll_offset: u16,
+    tools: Toolbox,
+    dialog: Dialog,
+    client: OpenAIClient,
 }
 
 impl LassoApp {
-    pub fn new() -> Self {
+    pub fn new(tools: Toolbox, config: &Config, client: OpenAIClient) -> Self {
+        let dialog: Dialog = Dialog::new(&config.default_model, &config.default_system_prompt, &tools);
         Self {
             running: false,
             text: "".to_owned(),
             cursor_offset: 0,
             history: Vec::new(),
             scroll_offset: 0,
+            tools,
+            dialog,
+            client,
         }
     }
 
-    fn handle_keypress(&mut self, event: KeyEvent) {
+    async fn handle_keypress(&mut self, event: KeyEvent) {
         assert!(event.is_press());
         if event.code == KeyCode::Char('c') && event.modifiers.contains(KeyModifiers::CONTROL) {
             self.running = false;
@@ -60,7 +69,19 @@ impl LassoApp {
                 self.cursor_offset += 1;
             }
             KeyCode::Enter => {
+                let text = self.text.split_off(0);
                 self.history.push(self.text.split_off(0));
+                if !self.dialog.extend(&text) {
+                    self.history.push("Failed to push text. Dialog is busy.".to_string());
+                }
+                match self.dialog.send(&self.client).await {
+                    Ok(response) => {
+                        for item in response.get_response() {
+                            self.history.push(item);
+                        }
+                    },
+                    Err(_) => self.history.push("Failed to send to client.".to_string()),
+                }
                 self.cursor_offset = 0;
             }
             _ => {}
@@ -79,9 +100,9 @@ impl LassoApp {
         }
     }
 
-    fn handle_event(&mut self, event: Event) -> Result<(), ()> {
+    async fn handle_event(&mut self, event: Event) -> Result<(), ()> {
         match event {
-            Event::Key(key_event) if key_event.is_press() => self.handle_keypress(key_event),
+            Event::Key(key_event) if key_event.is_press() => self.handle_keypress(key_event).await,
             Event::Mouse(mouse_event) => self.handle_mouse_event(mouse_event),
             _ => {}
         };
@@ -119,7 +140,7 @@ impl LassoApp {
         while self.running {
             terminal.draw(|frame| self.draw(frame)).map_err(|_| ())?;
             if let Some(Ok(event)) = reader.next().await {
-                self.handle_event(event)?;
+                self.handle_event(event).await?;
             }
         }
         stdout().execute(DisableMouseCapture).map_err(|_| ())?;
