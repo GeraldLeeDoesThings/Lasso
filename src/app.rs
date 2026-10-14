@@ -1,4 +1,4 @@
-use std::{io::stdout, todo};
+use std::{io::stdout, time::Duration, vec};
 
 use crossterm::{
     ExecutableCommand,
@@ -7,39 +7,47 @@ use crossterm::{
         KeyModifiers, MouseEvent, MouseEventKind,
     },
 };
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use ratatui::{
-    DefaultTerminal, Frame,
-    layout::{Constraint, Layout, Position, Spacing},
-    symbols::merge::MergeStrategy,
-    widgets::{Block, Borders, Paragraph},
+    DefaultTerminal, Frame, layout::{Constraint, Layout, Position, Spacing}, style::Stylize, symbols::merge::MergeStrategy, text::{Line, Span}, widgets::{Block, Borders, Paragraph},
 };
+use tokio::task::yield_now;
 
-use crate::{config::Config, dialog::{self, Dialog}, openai::OpenAIClient, toolbox::Toolbox};
+use crate::{
+    config::Config,
+    dialog::{Dialog, DialogRunHandle},
+    event_stream::PollableEventStream,
+    openai::OpenAIClient,
+    toolbox::Toolbox,
+};
 
 pub struct LassoApp {
     running: bool,
     text: String,
     cursor_offset: usize,
-    history: Vec<String>,
+    history: Vec<Line<'static>>,
     scroll_offset: u16,
-    tools: Toolbox,
-    dialog: Dialog,
-    client: OpenAIClient,
+    dialog_handle: DialogRunHandle,
+    dialog_buffer: Vec<Line<'static>>,
 }
 
 impl LassoApp {
     pub fn new(tools: Toolbox, config: &Config, client: OpenAIClient) -> Self {
-        let dialog: Dialog = Dialog::new(&config.default_model, &config.default_system_prompt, &tools);
+        let dialog_handle: DialogRunHandle = Dialog::new(
+            &config.default_model,
+            &config.default_system_prompt,
+            tools,
+            client,
+        )
+        .start();
         Self {
             running: false,
             text: "".to_owned(),
             cursor_offset: 0,
             history: Vec::new(),
             scroll_offset: 0,
-            tools,
-            dialog,
-            client,
+            dialog_handle,
+            dialog_buffer: Vec::new(),
         }
     }
 
@@ -70,18 +78,8 @@ impl LassoApp {
             }
             KeyCode::Enter => {
                 let text = self.text.split_off(0);
-                self.history.push(self.text.split_off(0));
-                if !self.dialog.extend(&text) {
-                    self.history.push("Failed to push text. Dialog is busy.".to_string());
-                }
-                match self.dialog.send(&self.client).await {
-                    Ok(response) => {
-                        for item in response.get_response() {
-                            self.history.push(item);
-                        }
-                    },
-                    Err(_) => self.history.push("Failed to send to client.".to_string()),
-                }
+                self.receive_message(Line::raw(text.clone()));
+                self.dialog_handle.send(text);
                 self.cursor_offset = 0;
             }
             _ => {}
@@ -109,11 +107,45 @@ impl LassoApp {
         Ok(())
     }
 
-    fn draw(&self, frame: &mut Frame) {
+    fn receive_message(&mut self, message: Line<'static>) {
+        self.history.push(message);
+        if ((self.scroll_offset + 1) as usize) < self.history.len() {
+            self.scroll_offset += 1;
+        }
+        assert!((self.scroll_offset as usize) <= self.history.len());
+    }
+
+    fn receive_many_messages<T: IntoIterator<Item = Line<'static>>>(&mut self, messages: T) {
+        let old_len = self.history.len();
+        self.history.extend(messages);
+        let diff = self.history.len() - old_len;
+        if self.scroll_offset as usize + diff < self.history.len() {
+            self.scroll_offset += diff as u16;
+        } else {
+            self.scroll_offset = (self.history.len().saturating_sub(1)) as u16;
+        }
+        assert!((self.scroll_offset as usize) <= self.history.len());
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        self.dialog_handle.receive(&mut self.dialog_buffer);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.append(&mut self.dialog_buffer);
+        self.receive_many_messages(lines);
         let [fill_area, text_area] = Layout::vertical([Constraint::Fill(1), Constraint::Length(3)])
             .spacing(Spacing::Overlap(1))
             .areas(frame.area());
-        let block = Paragraph::new(self.history.join("\n"))
+
+        let padding = fill_area
+            .height
+            .saturating_sub(2 + self.history.len() as u16);
+        let mut padded: Vec<Line<'_>> = vec![Line::raw("\n"); padding.into()];
+        padded.append(&mut self.history.clone());
+        let max_scroll =
+            (self.history.len() as u16).saturating_sub(fill_area.height.saturating_sub(2));
+        self.scroll_offset = self.scroll_offset.min(max_scroll);
+
+        let block = Paragraph::new(padded)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
@@ -135,11 +167,11 @@ impl LassoApp {
 
     pub async fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), ()> {
         self.running = true;
-        let mut reader = EventStream::new();
+        let mut reader = PollableEventStream::new(EventStream::new());
         stdout().execute(EnableMouseCapture).map_err(|_| ())?;
         while self.running {
             terminal.draw(|frame| self.draw(frame)).map_err(|_| ())?;
-            if let Some(Ok(event)) = reader.next().await {
+            if let Some(event) = reader.next() {
                 self.handle_event(event).await?;
             }
         }

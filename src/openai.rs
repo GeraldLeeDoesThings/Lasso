@@ -1,5 +1,9 @@
-use std::{fs::File, io::Write, iter, matches, todo};
+use std::{fs::File, io::Write, matches};
 
+use ratatui::{
+    style::{Color, Modifier, Style},
+    text::{Line, Span, ToLine},
+};
 use reqwest::{Client, Method, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -9,9 +13,7 @@ use crate::{
     embedding::{CreateEmbeddingResponse, EmbeddingRequest},
     openai::url_extensions::*,
     tools::{
-        custom_tool::{
-            CustomToolCall, CustomToolCallOutput, CustomToolSignature,
-        },
+        custom_tool::{CustomToolCall, CustomToolCallOutput, CustomToolSignature},
         function_tool::{FunctionCall, FunctionCallOutput, FunctionToolSignature},
         tool::ToolCaller,
     },
@@ -178,7 +180,6 @@ pub enum ResponseOutputMessageContent {
 }
 
 impl Into<String> for ResponseOutputMessageContent {
-   
     fn into(self) -> String {
         match self {
             Self::OutputText { text } => text,
@@ -249,31 +250,58 @@ impl CreateResponseResponse {
         self.output.iter().filter_map(|item| {
             if let ResponseOutputItem::ToolCall(tool_call) = item {
                 Some(tool_call)
-            }
-            else {
+            } else {
                 None
             }
         })
     }
-    
-    pub fn get_response(&self) -> Vec<String> {
-        let mut responses: Vec<String> = Vec::new();
+
+    pub fn into_responses(self) -> Vec<Line<'static>> {
+        let mut responses: Vec<Line<'static>> = Vec::new();
         for item in self.output.iter() {
             match item {
-                ResponseOutputItem::ModelOuput(
-                    ModelOutputItem::Message { id, content, role, status, phase }
-                ) => content.iter().for_each(|content_item| responses.push(content_item.clone().into())),
-                ResponseOutputItem::ModelOuput(
-                    ModelOutputItem::Reasoning { id, summary, content, encrypted_content, status }
-                ) => content.iter().for_each(|content_item| responses.push(content_item.text.clone())),
-                _ => {},
+                ResponseOutputItem::ModelOuput(ModelOutputItem::Message {
+                    id,
+                    content,
+                    role,
+                    status,
+                    phase,
+                }) => content.iter().for_each(|content_item| {
+                    <ResponseOutputMessageContent as std::convert::Into<String>>::into(
+                        content_item.clone(),
+                    )
+                    .lines()
+                    .for_each(|line| responses.push(Span::raw(line.to_owned()).into_left_aligned_line()))
+                }),
+                ResponseOutputItem::ModelOuput(ModelOutputItem::Reasoning {
+                    id,
+                    summary,
+                    content,
+                    encrypted_content,
+                    status,
+                }) => content.iter().for_each(|content_item| {
+                    content_item.text.lines().for_each(|line| {
+                        responses.push(
+                            Span::styled(
+                                line.to_owned(),
+                                Style::default()
+                                    .fg(Color::Gray)
+                                    .add_modifier(Modifier::ITALIC),
+                            )
+                            .into_left_aligned_line(),
+                        );
+                    });
+                }),
+                _ => {}
             }
         }
         responses
     }
 
     pub fn has_tool_calls(&self) -> bool {
-        self.output.iter().any(|item| matches!(item, ResponseOutputItem::ToolCall(_)))
+        self.output
+            .iter()
+            .any(|item| matches!(item, ResponseOutputItem::ToolCall(_)))
     }
 }
 
@@ -490,7 +518,7 @@ impl CreateResponseRequest {
             input,
             model,
             frequency_penalty: None,
-            reasoning: Some(Reasoning::new(Some(ReasoningEffort::None))),
+            reasoning: Some(Reasoning::new(Some(ReasoningEffort::Minimal))),
             verbosity: None,
             tools: vec![ChatCompletionTool::Namespace(Namespace::default())],
             tool_choice: Some(ToolChoice::Auto),
@@ -503,6 +531,7 @@ impl CreateResponseRequest {
     }
 }
 
+#[derive(Debug)]
 pub struct OpenAIClient {
     base_url: Url,
     embedding_base_url: Url,

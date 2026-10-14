@@ -1,4 +1,4 @@
-use std::{todo, unimplemented};
+use std::{fmt::Debug, todo, unimplemented};
 
 use crate::{
     openai::{ChatCompletionTool, ToolCallItem, ToolOutputItem},
